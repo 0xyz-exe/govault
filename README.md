@@ -6,7 +6,7 @@ GoVault is a local-first Go CLI prototype for protecting explicitly selected fil
 
 ## Status
 
-Implemented: initial `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, and `version` code paths. Not yet verified on native Windows/macOS; concurrency locking, transaction recovery, removal dry-run, and release screenshots remain incomplete.
+Implemented: `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, including authenticated `remove --dry-run`. GoVault is published at `https://github.com/0xyz-exe/govault`; CI passed on `1ea9e0fed29250fdf7037e66040463c0b9c4a771` (Linux, Windows and macOS test jobs; Linux/macOS race jobs; six cross-builds). Current local lifecycle tests pass on Windows/amd64. Native process-level runtime tests on hosted Windows/macOS, crash-consistent transactions, stronger cross-process locking, systematic fuzzing and release screenshots remain open.
 
 ## Build
 

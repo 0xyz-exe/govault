@@ -15,7 +15,7 @@ Provide an offline Go CLI to initialize a vault, encrypt selected files, list, e
 - List/info only after manifest authentication; support JSON output.
 - Extract only after complete authenticated decryption; reject traversal/overwrite.
 - Verify manifest, every referenced encrypted object and orphan absence; fail nonzero on corruption.
-- Remove only after valid authentication and confirmation; support dry-run is planned, not yet implemented.
+- Remove only after valid authentication and confirmation; authenticated `--dry-run` resolves the requested entry and reports its name, ID and size without modifying manifest or object data.
 - Provide help/version; hidden interactive passphrase input; no network runtime dependency.
 
 ## Non-functional / security requirements

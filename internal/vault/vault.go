@@ -421,6 +421,23 @@ func (v *Vault) Verify(passphrase string) error {
 	return nil
 }
 
+// PlanRemove authenticates the vault and resolves an entry without changing vault state.
+func (v *Vault) PlanRemove(id, passphrase string) (Entry, error) {
+	if !validID(id) {
+		return Entry{}, errors.New("invalid entry ID")
+	}
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return Entry{}, err
+	}
+	for _, entry := range m.Entries {
+		if entry.ID == id {
+			return entry, nil
+		}
+	}
+	return Entry{}, errors.New("entry not found")
+}
+
 func (v *Vault) Remove(id, passphrase string) error {
 	if err := acquireLock(v.root); err != nil {
 		return err

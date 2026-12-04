@@ -42,6 +42,7 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) error {
 	vaultPath := fs.String("vault", "./my-vault", "vault directory")
 	output := fs.String("output", "", "output file or directory")
 	jsonOut := fs.Bool("json", false, "write JSON output")
+	dryRun := fs.Bool("dry-run", false, "show removal target without changing the vault")
 	noColor := fs.Bool("no-color", false, "disable color output")
 	if err := fs.Parse(flagsFirst(args[1:])); err != nil {
 		return err
@@ -138,11 +139,19 @@ func Run(args []string, in io.Reader, out, errOut io.Writer) error {
 		return nil
 	case "remove":
 		if fs.NArg() != 1 {
-			return errors.New("usage: govault remove ENTRY_ID --vault PATH")
+			return errors.New("usage: govault remove ENTRY_ID --vault PATH [--dry-run]")
 		}
 		p, err := password(reader, terminal, out)
 		if err != nil {
 			return err
+		}
+		if *dryRun {
+			entry, err := v.PlanRemove(fs.Arg(0), p)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Dry run: would remove %s (ID %s, %d bytes). Vault unchanged.\n", entry.Name, entry.ID, entry.Size)
+			return nil
 		}
 		fmt.Fprintf(out, "Remove entry %s? [y/N] ", fs.Arg(0))
 		answer, _ := reader.ReadString('\n')
@@ -199,7 +208,7 @@ func commandHelp(w io.Writer, command string) {
 		"extract": "govault extract ENTRY_ID --output FILE --vault PATH",
 		"verify":  "govault verify --vault PATH",
 		"info":    "govault info --vault PATH [--json]",
-		"remove":  "govault remove ENTRY_ID --vault PATH",
+		"remove":  "govault remove ENTRY_ID --vault PATH [--dry-run]",
 	}
 	fmt.Fprintf(w, "%s\n", usage[command])
 }
