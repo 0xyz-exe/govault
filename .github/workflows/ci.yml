@@ -20,7 +20,7 @@ jobs:
           cache: true
       - run: test -z "$(gofmt -l cmd internal)"
         if: runner.os != 'Windows'
-      - run: if ((gofmt -l cmd internal).Length -ne 0) { exit 1 }
+      - run: if (@(gofmt -l cmd internal).Count -ne 0) { exit 1 }
         shell: pwsh
         if: runner.os == 'Windows'
       - run: go mod download
