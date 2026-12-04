@@ -4,9 +4,15 @@
 
 GoVault is a local-first Go CLI prototype for protecting explicitly selected files with age passphrase encryption. It makes no network requests during use. This project is under active development, has not been independently audited, and is not ready for production-critical data.
 
+## Project Preview
+
+![GoVault CLI workflow](docs/screenshots/govault-overview.png)
+
+*Rendered transcript from a real Windows/amd64 GoVault binary using a synthetic file. Initialization, encryption, listing, verification, extraction, and matching SHA-256 digests were exercised; passphrase and local paths are omitted.*
+
 ## Status
 
-Implemented: initial `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, and `version` code paths. Not yet verified on native Windows/macOS; concurrency locking, transaction recovery, removal dry-run, and release screenshots remain incomplete.
+GoVault supports `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, and authenticated `remove --dry-run`. OS-backed cross-process locks are implemented on Unix and Windows. The project is under active development, has not been independently audited, and is not ready for production-critical data. Crash recovery, filesystem race hardening, broader fuzz/failure testing, native CLI end-to-end tests, and release screenshots remain incomplete. The current locking changes are on [PR #1](https://github.com/0xyz-exe/govault/pull/1); required CI passed on its current head.
 
 ## Build
 

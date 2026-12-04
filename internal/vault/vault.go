@@ -75,30 +75,23 @@ func (v *Vault) Init(passphrase string) error {
 	return nil
 }
 
-func acquireLock(root string) error {
+func acquireLock(root string, exclusive bool) (*os.File, error) {
 	if _, err := os.Stat(filepath.Join(root, "vault.json")); err != nil {
-		return fmt.Errorf("open vault metadata: %w", err)
+		return nil, fmt.Errorf("open vault metadata: %w", err)
 	}
-	path := filepath.Join(root, ".lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if errors.Is(err, fs.ErrExist) {
-		return errors.New("vault is locked; verify no GoVault process is active before removing .lock")
-	}
+	// Keep this file permanently: deleting a locked inode can split lockers across files.
+	f, err := os.OpenFile(filepath.Join(root, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("open vault lock: %w", err)
 	}
-	if _, err := fmt.Fprintf(f, "%d\n", os.Getpid()); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
+	if err := platformLock(f, exclusive); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(path)
-		return err
-	}
-	return nil
+	return f, nil
 }
-func releaseLock(root string) { _ = os.Remove(filepath.Join(root, ".lock")) }
+
+func releaseLock(f *os.File) { _ = platformUnlock(f); _ = f.Close() }
 
 func (v *Vault) check() error {
 	b, err := os.ReadFile(filepath.Join(v.root, "vault.json"))
@@ -122,7 +115,17 @@ func (v *Vault) check() error {
 	return nil
 }
 
+// readManifest acquires a shared lock for snapshots; callers holding a lock use readManifestUnlocked.
 func (v *Vault) readManifest(passphrase string) (manifest, error) {
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return manifest{}, err
+	}
+	defer releaseLock(lock)
+	return v.readManifestUnlocked(passphrase)
+}
+
+func (v *Vault) readManifestUnlocked(passphrase string) (manifest, error) {
 	if err := v.check(); err != nil {
 		return manifest{}, err
 	}
@@ -198,11 +201,12 @@ func (v *Vault) writeManifest(m manifest, passphrase string) error {
 }
 
 func (v *Vault) Add(src, passphrase string) (Entry, error) {
-	if err := acquireLock(v.root); err != nil {
+	lock, err := acquireLock(v.root, true)
+	if err != nil {
 		return Entry{}, err
 	}
-	defer releaseLock(v.root)
-	m, err := v.readManifest(passphrase)
+	defer releaseLock(lock)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -284,7 +288,12 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 }
 
 func (v *Vault) List(passphrase string) ([]Entry, error) {
-	m, err := v.readManifest(passphrase)
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseLock(lock)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -293,10 +302,15 @@ func (v *Vault) List(passphrase string) ([]Entry, error) {
 }
 
 func (v *Vault) Extract(id, output, passphrase string) error {
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(lock)
 	if !validID(id) {
 		return errors.New("invalid entry ID")
 	}
-	m, err := v.readManifest(passphrase)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return err
 	}
@@ -368,7 +382,12 @@ func (v *Vault) Extract(id, output, passphrase string) error {
 }
 
 func (v *Vault) Verify(passphrase string) error {
-	m, err := v.readManifest(passphrase)
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return err
+	}
+	defer releaseLock(lock)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return err
 	}
@@ -421,15 +440,38 @@ func (v *Vault) Verify(passphrase string) error {
 	return nil
 }
 
+// PlanRemove authenticates the vault and resolves an entry without changing vault state.
+func (v *Vault) PlanRemove(id, passphrase string) (Entry, error) {
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer releaseLock(lock)
+	if !validID(id) {
+		return Entry{}, errors.New("invalid entry ID")
+	}
+	m, err := v.readManifestUnlocked(passphrase)
+	if err != nil {
+		return Entry{}, err
+	}
+	for _, entry := range m.Entries {
+		if entry.ID == id {
+			return entry, nil
+		}
+	}
+	return Entry{}, errors.New("entry not found")
+}
+
 func (v *Vault) Remove(id, passphrase string) error {
-	if err := acquireLock(v.root); err != nil {
+	lock, err := acquireLock(v.root, true)
+	if err != nil {
 		return err
 	}
-	defer releaseLock(v.root)
+	defer releaseLock(lock)
 	if !validID(id) {
 		return errors.New("invalid entry ID")
 	}
-	m, err := v.readManifest(passphrase)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return err
 	}
@@ -455,7 +497,12 @@ func (v *Vault) Remove(id, passphrase string) error {
 }
 
 func (v *Vault) Info(passphrase string) (Metadata, int, int64, error) {
-	m, err := v.readManifest(passphrase)
+	lock, err := acquireLock(v.root, false)
+	if err != nil {
+		return Metadata{}, 0, 0, err
+	}
+	defer releaseLock(lock)
+	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return Metadata{}, 0, 0, err
 	}
