@@ -152,12 +152,14 @@ func TestAddRejectsLockedVaultAndPreservesSource(t *testing.T) {
 	if err := os.WriteFile(src, want, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".lock"), []byte("test lock"), 0600); err != nil {
+	lock, err := acquireLock(root, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := v.Add(src, testPassphrase); err == nil {
 		t.Fatal("Add ignored lock contention")
 	}
+	releaseLock(lock)
 	got, err := os.ReadFile(src)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("source changed: %q err=%v", got, err)

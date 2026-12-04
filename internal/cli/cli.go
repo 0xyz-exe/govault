@@ -172,9 +172,19 @@ func flagsFirst(args []string) []string {
 	positional := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
 		if strings.HasPrefix(a, "-") {
 			flags = append(flags, a)
-			if (a == "--vault" || a == "--output") && i+1 < len(args) {
+			if a == "--vault" || a == "--output" {
+				if strings.Contains(a, "=") {
+					continue
+				}
+				if i+1 >= len(args) {
+					continue
+				}
 				i++
 				flags = append(flags, args[i])
 			}
