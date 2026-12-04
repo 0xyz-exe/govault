@@ -1,0 +1,515 @@
+package vault
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+)
+
+const formatVersion = 1
+const manifestName = "manifest.age"
+
+type Metadata struct {
+	FormatVersion int    `json:"format_version"`
+	Backend       string `json:"backend"`
+}
+type Entry struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	Size    int64     `json:"size"`
+	Created time.Time `json:"created"`
+}
+type manifest struct {
+	Version int     `json:"version"`
+	Entries []Entry `json:"entries"`
+}
+type Vault struct{ root string }
+
+func Open(root string) (*Vault, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	return &Vault{root: abs}, nil
+}
+
+func (v *Vault) Init(passphrase string) error {
+	if passphrase == "" {
+		return errors.New("passphrase must not be empty")
+	}
+	if _, err := os.Lstat(v.root); err == nil {
+		return fmt.Errorf("vault path already exists: %s", v.root)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(v.root)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(v.root, 0700); err != nil {
+		return err
+	}
+	rollback := func(e error) error { _ = os.RemoveAll(v.root); return e }
+	if err := os.Mkdir(filepath.Join(v.root, "objects"), 0700); err != nil {
+		return rollback(err)
+	}
+	if err := writeJSON(filepath.Join(v.root, "vault.json"), Metadata{formatVersion, "age+scrypt"}); err != nil {
+		return rollback(err)
+	}
+	if err := v.writeManifest(manifest{Version: formatVersion}, passphrase); err != nil {
+		return rollback(err)
+	}
+	return nil
+}
+
+func acquireLock(root string) error {
+	if _, err := os.Stat(filepath.Join(root, "vault.json")); err != nil {
+		return fmt.Errorf("open vault metadata: %w", err)
+	}
+	path := filepath.Join(root, ".lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, fs.ErrExist) {
+		return errors.New("vault is locked; verify no GoVault process is active before removing .lock")
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(f, "%d\n", os.Getpid()); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
+}
+func releaseLock(root string) { _ = os.Remove(filepath.Join(root, ".lock")) }
+
+func (v *Vault) check() error {
+	b, err := os.ReadFile(filepath.Join(v.root, "vault.json"))
+	if err != nil {
+		return fmt.Errorf("open vault metadata: %w", err)
+	}
+	var m Metadata
+	if err := json.Unmarshal(b, &m); err != nil {
+		return fmt.Errorf("invalid vault metadata: %w", err)
+	}
+	if m.FormatVersion != formatVersion || m.Backend != "age+scrypt" {
+		return errors.New("unsupported vault format or crypto backend")
+	}
+	info, err := os.Lstat(filepath.Join(v.root, "objects"))
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("objects path is not a safe directory")
+	}
+	return nil
+}
+
+func (v *Vault) readManifest(passphrase string) (manifest, error) {
+	if err := v.check(); err != nil {
+		return manifest{}, err
+	}
+	f, err := os.Open(filepath.Join(v.root, manifestName))
+	if err != nil {
+		return manifest{}, err
+	}
+	defer f.Close()
+	id, err := age.NewScryptIdentity(passphrase)
+	if err != nil {
+		return manifest{}, err
+	}
+	id.SetMaxWorkFactor(20)
+	r, err := age.Decrypt(f, id)
+	if err != nil {
+		return manifest{}, fmt.Errorf("authenticate manifest (wrong passphrase or damaged vault): %w", err)
+	}
+	b, err := io.ReadAll(io.LimitReader(r, 16<<20))
+	if err != nil {
+		return manifest{}, err
+	}
+	if len(b) == 16<<20 {
+		return manifest{}, errors.New("manifest exceeds 16 MiB limit")
+	}
+	var m manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return manifest{}, fmt.Errorf("invalid manifest: %w", err)
+	}
+	if m.Version != formatVersion {
+		return manifest{}, errors.New("unsupported manifest version")
+	}
+	seen := map[string]bool{}
+	for _, e := range m.Entries {
+		if !validID(e.ID) || seen[e.ID] || e.Name == "" || filepath.Base(e.Name) != e.Name {
+			return manifest{}, errors.New("manifest contains invalid entry")
+		}
+		seen[e.ID] = true
+	}
+	return m, nil
+}
+
+func (v *Vault) writeManifest(m manifest, passphrase string) error {
+	key, err := age.NewScryptRecipient(passphrase)
+	if err != nil {
+		return err
+	}
+	key.SetWorkFactor(18)
+	f, err := os.CreateTemp(v.root, ".manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		return err
+	}
+	w, err := age.Encrypt(f, key)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	encErr := json.NewEncoder(w).Encode(m)
+	closeErr := w.Close()
+	syncErr := f.Sync()
+	fileErr := f.Close()
+	for _, e := range []error{encErr, closeErr, syncErr, fileErr} {
+		if e != nil {
+			return e
+		}
+	}
+	return publish(name, filepath.Join(v.root, manifestName))
+}
+
+func (v *Vault) Add(src, passphrase string) (Entry, error) {
+	if err := acquireLock(v.root); err != nil {
+		return Entry{}, err
+	}
+	defer releaseLock(v.root)
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return Entry{}, err
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return Entry{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Entry{}, errors.New("input must be a regular file; symlinks and special files are not supported")
+	}
+	name := filepath.Base(src)
+	for _, e := range m.Entries {
+		if strings.EqualFold(e.Name, name) {
+			return Entry{}, errors.New("an entry with this filename already exists")
+		}
+	}
+	if err := ensureObjects(v.root); err != nil {
+		return Entry{}, err
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return Entry{}, err
+	}
+	id := hex.EncodeToString(raw[:])
+	input, err := os.Open(src)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer input.Close()
+	objDir := filepath.Join(v.root, "objects")
+	tmp, err := os.CreateTemp(objDir, ".object-*.tmp")
+	if err != nil {
+		return Entry{}, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return Entry{}, err
+	}
+	key, err := age.NewScryptRecipient(passphrase)
+	if err != nil {
+		tmp.Close()
+		return Entry{}, err
+	}
+	key.SetWorkFactor(18)
+	w, err := age.Encrypt(tmp, key)
+	if err != nil {
+		tmp.Close()
+		return Entry{}, err
+	}
+	if _, err := fmt.Fprintf(w, "GOV1 %s %d%c", id, info.Size(), 10); err != nil {
+		w.Close()
+		tmp.Close()
+		return Entry{}, err
+	}
+	copied, copyErr := io.Copy(w, input)
+	if copyErr == nil && copied != info.Size() {
+		copyErr = errors.New("input file changed while it was being encrypted")
+	}
+	closeErr := w.Close()
+	syncErr := tmp.Sync()
+	fileErr := tmp.Close()
+	for _, e := range []error{copyErr, closeErr, syncErr, fileErr} {
+		if e != nil {
+			return Entry{}, e
+		}
+	}
+	if err := os.Rename(tmpName, filepath.Join(objDir, id+".age")); err != nil {
+		return Entry{}, err
+	}
+	e := Entry{id, name, info.Size(), time.Now().UTC()}
+	m.Entries = append(m.Entries, e)
+	if err := v.writeManifest(m, passphrase); err != nil {
+		_ = os.Remove(filepath.Join(objDir, id+".age"))
+		return Entry{}, err
+	}
+	return e, nil
+}
+
+func (v *Vault) List(passphrase string) ([]Entry, error) {
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(m.Entries, func(i, j int) bool { return m.Entries[i].Name < m.Entries[j].Name })
+	return m.Entries, nil
+}
+
+func (v *Vault) Extract(id, output, passphrase string) error {
+	if !validID(id) {
+		return errors.New("invalid entry ID")
+	}
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return err
+	}
+	var entry *Entry
+	for i := range m.Entries {
+		if m.Entries[i].ID == id {
+			entry = &m.Entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		return errors.New("entry not found")
+	}
+	if _, err := os.Lstat(output); err == nil {
+		return errors.New("output already exists; refusing to overwrite")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(output), 0700); err != nil {
+		return err
+	}
+	src := filepath.Join(v.root, "objects", id+".age")
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ident, err := age.NewScryptIdentity(passphrase)
+	if err != nil {
+		return err
+	}
+	ident.SetMaxWorkFactor(20)
+	r, err := age.Decrypt(f, ident)
+	if err != nil {
+		return fmt.Errorf("decrypt object: %w", err)
+	}
+	payload := bufio.NewReader(r)
+	header, err := payload.ReadString('\n')
+	fields := strings.Fields(header)
+	var gotSize int64
+	if len(fields) == 3 {
+		gotSize, _ = strconv.ParseInt(fields[2], 10, 64)
+	}
+	if err != nil || len(fields) != 3 || fields[0] != "GOV1" || fields[1] != id || gotSize != entry.Size {
+		return errors.New("encrypted object metadata does not match manifest entry")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(output), ".govault-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	n, copyErr := io.Copy(tmp, payload)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	for _, e := range []error{copyErr, syncErr, closeErr} {
+		if e != nil {
+			return e
+		}
+	}
+	if n != entry.Size {
+		return errors.New("authenticated object size does not match manifest")
+	}
+	return publishNoReplace(tmpName, output)
+}
+
+func (v *Vault) Verify(passphrase string) error {
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return err
+	}
+	expected := map[string]bool{}
+	for _, e := range m.Entries {
+		expected[e.ID+".age"] = true
+		f, err := os.Open(filepath.Join(v.root, "objects", e.ID+".age"))
+		if err != nil {
+			return fmt.Errorf("entry %s: %w", e.ID, err)
+		}
+		ident, _ := age.NewScryptIdentity(passphrase)
+		ident.SetMaxWorkFactor(20)
+		r, err := age.Decrypt(f, ident)
+		if err != nil {
+			f.Close()
+			return fmt.Errorf("entry %s: %w", e.ID, err)
+		}
+		payload := bufio.NewReader(r)
+		header, headerErr := payload.ReadString('\n')
+		fields := strings.Fields(header)
+		var gotSize int64
+		if len(fields) == 3 {
+			gotSize, _ = strconv.ParseInt(fields[2], 10, 64)
+		}
+		if headerErr != nil || len(fields) != 3 || fields[0] != "GOV1" || fields[1] != e.ID || gotSize != e.Size {
+			f.Close()
+			return fmt.Errorf("entry %s: encrypted object metadata mismatch", e.ID)
+		}
+		n, readErr := io.Copy(io.Discard, payload)
+		closeErr := f.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n != e.Size {
+			return fmt.Errorf("entry %s: size mismatch", e.ID)
+		}
+	}
+	items, err := os.ReadDir(filepath.Join(v.root, "objects"))
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if !expected[item.Name()] {
+			return fmt.Errorf("unexpected object: %s", item.Name())
+		}
+	}
+	return nil
+}
+
+func (v *Vault) Remove(id, passphrase string) error {
+	if err := acquireLock(v.root); err != nil {
+		return err
+	}
+	defer releaseLock(v.root)
+	if !validID(id) {
+		return errors.New("invalid entry ID")
+	}
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return err
+	}
+	i := -1
+	for n := range m.Entries {
+		if m.Entries[n].ID == id {
+			i = n
+			break
+		}
+	}
+	if i < 0 {
+		return errors.New("entry not found")
+	}
+	old := m.Entries[i]
+	m.Entries = append(m.Entries[:i], m.Entries[i+1:]...)
+	if err := v.writeManifest(m, passphrase); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(v.root, "objects", old.ID+".age")); err != nil {
+		return fmt.Errorf("manifest updated but object cleanup failed: %w", err)
+	}
+	return nil
+}
+
+func (v *Vault) Info(passphrase string) (Metadata, int, int64, error) {
+	m, err := v.readManifest(passphrase)
+	if err != nil {
+		return Metadata{}, 0, 0, err
+	}
+	var n int64
+	items, err := os.ReadDir(filepath.Join(v.root, "objects"))
+	if err != nil {
+		return Metadata{}, 0, 0, err
+	}
+	for _, item := range items {
+		if i, e := item.Info(); e == nil {
+			n += i.Size()
+		}
+	}
+	return Metadata{formatVersion, "age+scrypt"}, len(m.Entries), n, nil
+}
+
+func validID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+func ensureObjects(root string) error {
+	i, e := os.Lstat(filepath.Join(root, "objects"))
+	if e != nil {
+		return e
+	}
+	if !i.IsDir() || i.Mode()&os.ModeSymlink != 0 {
+		return errors.New("objects path is unsafe")
+	}
+	return nil
+}
+func writeJSON(path string, value any) error {
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	return json.NewEncoder(f).Encode(value)
+}
+func publish(src, dst string) error {
+	return os.Rename(src, dst)
+}
+func publishNoReplace(src, dst string) error {
+	_, e := os.Lstat(dst)
+	if e == nil {
+		return errors.New("output already exists; refusing to overwrite")
+	}
+	if !errors.Is(e, fs.ErrNotExist) {
+		return e
+	}
+	if err := os.Link(src, dst); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}

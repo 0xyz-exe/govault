@@ -1,0 +1,5 @@
+# Cryptography
+
+GoVault delegates passphrase encryption to age (`filippo.io/age` v1.2.1): `ScryptRecipient` wraps a random file key using scrypt and age's authenticated streaming format; `ScryptIdentity` unwraps it. Object content and the manifest are encrypted separately. The project does not implement cryptographic primitives or claim AES-GCM/Argon2id. Recipient work factor is 18; identities reject work factors above 20 to limit malicious KDF parameters. A stronger work factor costs more CPU and RAM; benchmark target hardware before tuning.
+
+Passphrases exist in process memory during a command. Go does not guarantee memory zeroization. Ciphertext file counts, approximate sizes, and filesystem metadata remain visible. A valid older vault snapshot can be replayed; rollback detection is not provided. Review age release compatibility before upgrades and test representative old vaults.

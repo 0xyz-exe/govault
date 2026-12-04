@@ -1,0 +1,5 @@
+/govault
+/coverage.out
+/dist/
+*.test
+.DS_Store
