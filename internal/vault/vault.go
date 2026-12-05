@@ -37,8 +37,12 @@ type manifest struct {
 	Entries []Entry `json:"entries"`
 }
 type Vault struct {
-	root    string
-	publish func(src, dst string) error
+	root         string
+	publish      func(src, dst string) error
+	createObject func(dir, pattern string) (*os.File, error)
+	writeObject  func(io.Writer, io.Reader) (int64, error)
+	closeObject  func(io.WriteCloser) error
+	syncObject   func(*os.File) error
 }
 
 func (v *Vault) publishFile(src, dst string) error {
@@ -46,6 +50,34 @@ func (v *Vault) publishFile(src, dst string) error {
 		return v.publish(src, dst)
 	}
 	return publish(src, dst)
+}
+
+func (v *Vault) createObjectFile(dir, pattern string) (*os.File, error) {
+	if v.createObject != nil {
+		return v.createObject(dir, pattern)
+	}
+	return os.CreateTemp(dir, pattern)
+}
+
+func (v *Vault) writeEncryptedObject(dst io.Writer, src io.Reader) (int64, error) {
+	if v.writeObject != nil {
+		return v.writeObject(dst, src)
+	}
+	return io.Copy(dst, src)
+}
+
+func (v *Vault) closeEncryptedObject(w io.WriteCloser) error {
+	if v.closeObject != nil {
+		return v.closeObject(w)
+	}
+	return w.Close()
+}
+
+func (v *Vault) syncObjectFile(f *os.File) error {
+	if v.syncObject != nil {
+		return v.syncObject(f)
+	}
+	return f.Sync()
 }
 
 func Open(root string) (*Vault, error) {
@@ -254,7 +286,7 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 	}
 	defer input.Close()
 	objDir := filepath.Join(v.root, "objects")
-	tmp, err := os.CreateTemp(objDir, ".object-*.tmp")
+	tmp, err := v.createObjectFile(objDir, ".object-*.tmp")
 	if err != nil {
 		return Entry{}, err
 	}
@@ -280,12 +312,12 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 		tmp.Close()
 		return Entry{}, err
 	}
-	copied, copyErr := io.Copy(w, input)
+	copied, copyErr := v.writeEncryptedObject(w, input)
 	if copyErr == nil && copied != info.Size() {
 		copyErr = errors.New("input file changed while it was being encrypted")
 	}
-	closeErr := w.Close()
-	syncErr := tmp.Sync()
+	closeErr := v.closeEncryptedObject(w)
+	syncErr := v.syncObjectFile(tmp)
 	fileErr := tmp.Close()
 	for _, e := range []error{copyErr, closeErr, syncErr, fileErr} {
 		if e != nil {

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,32 +22,124 @@ func TestAddPublicationFailuresPreserveCommittedStateAndSource(t *testing.T) {
 			previous := v.publish
 			v.publish = func(src, dst string) error {
 				base := filepath.Base(dst)
-				if failAt == "object" && strings.HasSuffix(base, ".age") || failAt == "manifest" && base == manifestName {
+				if failAt == "object" && strings.HasSuffix(base, ".age") {
 					return os.ErrPermission
 				}
 				if previous != nil {
-					return previous(src, dst)
+					if err := previous(src, dst); err != nil {
+						return err
+					}
+				} else if err := publish(src, dst); err != nil {
+					return err
 				}
-				return publish(src, dst)
+				if failAt == "manifest" && base == manifestName {
+					return os.ErrPermission // publication succeeded; report an uncertain outcome
+				}
+				return nil
 			}
 			if _, err := v.Add(source, testPassphrase); err == nil {
-				t.Fatal("expected injected publication failure")
+				t.Fatal("expected injected publication error")
 			}
 			gotSource, err := os.ReadFile(source)
 			if err != nil || !bytes.Equal(gotSource, original) {
 				t.Fatalf("source changed: %q, %v", gotSource, err)
 			}
 			entries, err := v.List(testPassphrase)
-			if err != nil || len(entries) != 1 || entries[0].ID != committed.ID {
-				t.Fatalf("committed manifest changed: %+v, %v", entries, err)
+			wantEntries := 1
+			if failAt == "manifest" {
+				wantEntries = 2 // rename committed before the injected error
 			}
-			if err := v.Verify(testPassphrase); failAt == "object" && err != nil {
-				t.Fatalf("committed baseline invalid after failed object publication: %v", err)
-			} else if failAt == "manifest" && err == nil {
-				t.Fatal("expected preserved unproven object to require explicit review")
+			if err != nil || len(entries) != wantEntries {
+				t.Fatalf("unexpected authoritative manifest: %+v, %v", entries, err)
+			}
+			baselineFound := false
+			for _, entry := range entries {
+				if entry.ID == committed.ID {
+					baselineFound = true
+				}
+			}
+			if !baselineFound {
+				t.Fatal("previously committed entry missing from manifest")
+			}
+			if err := v.Verify(testPassphrase); err != nil {
+				t.Fatalf("committed state invalid after injected publication error: %v", err)
+			}
+			if failAt == "manifest" {
+				found := false
+				for _, entry := range entries {
+					if entry.Name == filepath.Base(source) {
+						found = true
+						out := filepath.Join(t.TempDir(), "recovered.bin")
+						if err := v.Extract(entry.ID, out, testPassphrase); err != nil {
+							t.Fatalf("extract entry committed before error: %v", err)
+						}
+						got, err := os.ReadFile(out)
+						if err != nil || !bytes.Equal(got, original) {
+							t.Fatalf("uncertain commit payload mismatch: %q, %v", got, err)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("new entry absent although manifest publication occurred")
+				}
 			}
 			if _, err := os.Stat(filepath.Join(root, "objects", committed.ID+".age")); err != nil {
 				t.Fatalf("committed object lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestAddObjectFailuresKeepCommittedDataAndSource(t *testing.T) {
+	for _, failAt := range []string{"create", "write", "close", "sync"} {
+		t.Run(failAt, func(t *testing.T) {
+			v, _ := newTestVault(t)
+			baseline := []byte("committed baseline payload")
+			committed := addTestEntry(t, v, baseline)
+			source := filepath.Join(t.TempDir(), "source.bin")
+			original := []byte("new payload to preserve")
+			if err := os.WriteFile(source, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch failAt {
+			case "create":
+				v.createObject = func(string, string) (*os.File, error) { return nil, os.ErrPermission }
+			case "write":
+				v.writeObject = func(dst io.Writer, src io.Reader) (int64, error) {
+					buf := make([]byte, 5)
+					n, _ := src.Read(buf)
+					_, _ = dst.Write(buf[:n])
+					return int64(n), os.ErrPermission
+				}
+			case "close":
+				v.closeObject = func(w io.WriteCloser) error {
+					_ = w.Close()
+					return os.ErrPermission
+				}
+			case "sync":
+				v.syncObject = func(f *os.File) error { _ = f.Sync(); return os.ErrPermission }
+			}
+			if _, err := v.Add(source, testPassphrase); err == nil {
+				t.Fatal("expected injected error")
+			}
+			entries, err := v.List(testPassphrase)
+			if err != nil || len(entries) != 1 || entries[0].ID != committed.ID {
+				t.Fatalf("manifest changed: entries=%+v err=%v", entries, err)
+			}
+			out := filepath.Join(t.TempDir(), "restored.bin")
+			if err := v.Extract(committed.ID, out, testPassphrase); err != nil {
+				t.Fatalf("extract committed entry: %v", err)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil || !bytes.Equal(got, baseline) {
+				t.Fatalf("committed payload mismatch: %q err=%v", got, err)
+			}
+			gotSource, err := os.ReadFile(source)
+			if err != nil || !bytes.Equal(gotSource, original) {
+				t.Fatalf("source changed: %q err=%v", gotSource, err)
+			}
+			if err := v.Verify(testPassphrase); err != nil {
+				t.Fatalf("vault invalid after pre-publication failure: %v", err)
 			}
 		})
 	}
