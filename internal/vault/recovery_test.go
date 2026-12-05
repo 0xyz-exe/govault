@@ -8,6 +8,50 @@ import (
 	"testing"
 )
 
+func TestAddPublicationFailuresPreserveCommittedStateAndSource(t *testing.T) {
+	for _, failAt := range []string{"object", "manifest"} {
+		t.Run(failAt, func(t *testing.T) {
+			v, root := newTestVault(t)
+			committed := addTestEntry(t, v, []byte("committed baseline"))
+			source := filepath.Join(t.TempDir(), "new.bin")
+			original := []byte("source remains intact")
+			if err := os.WriteFile(source, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			previous := v.publish
+			v.publish = func(src, dst string) error {
+				base := filepath.Base(dst)
+				if failAt == "object" && strings.HasSuffix(base, ".age") || failAt == "manifest" && base == manifestName {
+					return os.ErrPermission
+				}
+				if previous != nil {
+					return previous(src, dst)
+				}
+				return publish(src, dst)
+			}
+			if _, err := v.Add(source, testPassphrase); err == nil {
+				t.Fatal("expected injected publication failure")
+			}
+			gotSource, err := os.ReadFile(source)
+			if err != nil || !bytes.Equal(gotSource, original) {
+				t.Fatalf("source changed: %q, %v", gotSource, err)
+			}
+			entries, err := v.List(testPassphrase)
+			if err != nil || len(entries) != 1 || entries[0].ID != committed.ID {
+				t.Fatalf("committed manifest changed: %+v, %v", entries, err)
+			}
+			if err := v.Verify(testPassphrase); failAt == "object" && err != nil {
+				t.Fatalf("committed baseline invalid after failed object publication: %v", err)
+			} else if failAt == "manifest" && err == nil {
+				t.Fatal("expected preserved unproven object to require explicit review")
+			}
+			if _, err := os.Stat(filepath.Join(root, "objects", committed.ID+".age")); err != nil {
+				t.Fatalf("committed object lost: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoverObjectsPreservesUnprovenOrphansAndCommittedFiles(t *testing.T) {
 	v, root := newTestVault(t)
 	entry := addTestEntry(t, v, []byte("committed data"))

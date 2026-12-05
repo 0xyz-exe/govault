@@ -36,7 +36,17 @@ type manifest struct {
 	Version int     `json:"version"`
 	Entries []Entry `json:"entries"`
 }
-type Vault struct{ root string }
+type Vault struct {
+	root    string
+	publish func(src, dst string) error
+}
+
+func (v *Vault) publishFile(src, dst string) error {
+	if v.publish != nil {
+		return v.publish(src, dst)
+	}
+	return publish(src, dst)
+}
 
 func Open(root string) (*Vault, error) {
 	abs, err := filepath.Abs(root)
@@ -168,6 +178,10 @@ func (v *Vault) readManifestUnlocked(passphrase string) (manifest, error) {
 }
 
 func (v *Vault) writeManifest(m manifest, passphrase string) error {
+	return v.writeManifestWithPublisher(m, passphrase, v.publishFile)
+}
+
+func (v *Vault) writeManifestWithPublisher(m manifest, passphrase string, publishFile func(string, string) error) error {
 	key, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return err
@@ -197,7 +211,7 @@ func (v *Vault) writeManifest(m manifest, passphrase string) error {
 			return e
 		}
 	}
-	return publish(name, filepath.Join(v.root, manifestName))
+	return publishFile(name, filepath.Join(v.root, manifestName))
 }
 
 func (v *Vault) Add(src, passphrase string) (Entry, error) {
@@ -278,7 +292,7 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 			return Entry{}, e
 		}
 	}
-	if err := os.Rename(tmpName, filepath.Join(objDir, id+".age")); err != nil {
+	if err := v.publishFile(tmpName, filepath.Join(objDir, id+".age")); err != nil {
 		return Entry{}, err
 	}
 	e := Entry{id, name, info.Size(), time.Now().UTC()}
