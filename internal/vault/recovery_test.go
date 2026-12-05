@@ -145,6 +145,72 @@ func TestAddObjectFailuresKeepCommittedDataAndSource(t *testing.T) {
 	}
 }
 
+func TestManifestFailuresPreserveAuthoritativeState(t *testing.T) {
+	for _, failAt := range []string{"create", "write", "close", "sync", "publish-after"} {
+		t.Run(failAt, func(t *testing.T) {
+			v, _ := newTestVault(t)
+			baseline := addTestEntry(t, v, []byte("manifest baseline"))
+			unknown := filepath.Join(v.root, "objects", "operator-file")
+			if err := os.WriteFile(unknown, []byte("keep unknown data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := v.readManifest(testPassphrase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			createTemp := v.createManifestFile
+			encode := v.writeEncryptedManifest
+			closeWriter := v.closeEncryptedManifest
+			syncFile := v.syncManifestFile
+			publishFile := v.publishFile
+			switch failAt {
+			case "create":
+				createTemp = func(string, string) (*os.File, error) { return nil, os.ErrPermission }
+			case "write":
+				writerVault := *v
+				writerVault.manifestWriteFn = func(w io.Writer, data []byte) error {
+					_, _ = io.WriteString(w, "partial")
+					return os.ErrPermission
+				}
+				encode = writerVault.writeEncryptedManifest
+			case "close":
+				closeWriter = func(w io.WriteCloser) error { _ = w.Close(); return os.ErrPermission }
+			case "sync":
+				syncFile = func(f *os.File) error { _ = f.Sync(); return os.ErrPermission }
+			case "publish-after":
+				publishFile = func(src, dst string) error {
+					if err := publish(src, dst); err != nil {
+						return err
+					}
+					return os.ErrPermission
+				}
+			}
+			after := before
+			if failAt == "publish-after" {
+				after.Entries = append([]Entry(nil), before.Entries...)
+				after.Entries[0].Name = "renamed-after-commit.bin"
+			}
+			if err := v.writeManifestWithOperations(after, testPassphrase, publishFile, createTemp, encode, closeWriter, syncFile); err == nil {
+				t.Fatal("expected injected manifest failure")
+			}
+			got, err := v.readManifest(testPassphrase)
+			if err != nil {
+				t.Fatalf("manifest cannot be authenticated: %v", err)
+			}
+			wantName := before.Entries[0].Name
+			if failAt == "publish-after" {
+				wantName = "renamed-after-commit.bin"
+			}
+			if len(got.Entries) != len(before.Entries) || got.Entries[0].ID != baseline.ID || got.Entries[0].Name != wantName {
+				t.Fatalf("unexpected manifest after %s failure: %+v", failAt, got.Entries)
+			}
+			if _, err := os.Stat(unknown); err != nil {
+				t.Fatalf("unknown file removed: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoverObjectsPreservesUnprovenOrphansAndCommittedFiles(t *testing.T) {
 	v, root := newTestVault(t)
 	entry := addTestEntry(t, v, []byte("committed data"))

@@ -37,12 +37,16 @@ type manifest struct {
 	Entries []Entry `json:"entries"`
 }
 type Vault struct {
-	root         string
-	publish      func(src, dst string) error
-	createObject func(dir, pattern string) (*os.File, error)
-	writeObject  func(io.Writer, io.Reader) (int64, error)
-	closeObject  func(io.WriteCloser) error
-	syncObject   func(*os.File) error
+	root            string
+	publish         func(src, dst string) error
+	createObject    func(dir, pattern string) (*os.File, error)
+	writeObject     func(io.Writer, io.Reader) (int64, error)
+	closeObject     func(io.WriteCloser) error
+	syncObject      func(*os.File) error
+	createManifest  func(string, string) (*os.File, error)
+	manifestWriteFn func(io.Writer, []byte) error
+	closeManifest   func(io.WriteCloser) error
+	syncManifest    func(*os.File) error
 }
 
 func (v *Vault) publishFile(src, dst string) error {
@@ -76,6 +80,38 @@ func (v *Vault) closeEncryptedObject(w io.WriteCloser) error {
 func (v *Vault) syncObjectFile(f *os.File) error {
 	if v.syncObject != nil {
 		return v.syncObject(f)
+	}
+	return f.Sync()
+}
+
+func (v *Vault) createManifestFile(dir, pattern string) (*os.File, error) {
+	if v.createManifest != nil {
+		return v.createManifest(dir, pattern)
+	}
+	return os.CreateTemp(dir, pattern)
+}
+
+func (v *Vault) writeEncryptedManifest(w io.Writer, m manifest) error {
+	if v.manifestWriteFn != nil {
+		data, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return v.manifestWriteFn(w, append(data, '\n'))
+	}
+	return json.NewEncoder(w).Encode(m)
+}
+
+func (v *Vault) closeEncryptedManifest(w io.WriteCloser) error {
+	if v.closeManifest != nil {
+		return v.closeManifest(w)
+	}
+	return w.Close()
+}
+
+func (v *Vault) syncManifestFile(f *os.File) error {
+	if v.syncManifest != nil {
+		return v.syncManifest(f)
 	}
 	return f.Sync()
 }
@@ -214,12 +250,16 @@ func (v *Vault) writeManifest(m manifest, passphrase string) error {
 }
 
 func (v *Vault) writeManifestWithPublisher(m manifest, passphrase string, publishFile func(string, string) error) error {
+	return v.writeManifestWithOperations(m, passphrase, publishFile, v.createManifestFile, v.writeEncryptedManifest, v.closeEncryptedManifest, v.syncManifestFile)
+}
+
+func (v *Vault) writeManifestWithOperations(m manifest, passphrase string, publishFile func(string, string) error, createTemp func(string, string) (*os.File, error), encode func(io.Writer, manifest) error, closeWriter func(io.WriteCloser) error, syncFile func(*os.File) error) error {
 	key, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return err
 	}
 	key.SetWorkFactor(18)
-	f, err := os.CreateTemp(v.root, ".manifest-*.tmp")
+	f, err := createTemp(v.root, ".manifest-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -234,9 +274,9 @@ func (v *Vault) writeManifestWithPublisher(m manifest, passphrase string, publis
 		f.Close()
 		return err
 	}
-	encErr := json.NewEncoder(w).Encode(m)
-	closeErr := w.Close()
-	syncErr := f.Sync()
+	encErr := encode(w, m)
+	closeErr := closeWriter(w)
+	syncErr := syncFile(f)
 	fileErr := f.Close()
 	for _, e := range []error{encErr, closeErr, syncErr, fileErr} {
 		if e != nil {
