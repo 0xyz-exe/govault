@@ -210,6 +210,9 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
+	if err := recoverObjects(v.root, m); err != nil {
+		return Entry{}, fmt.Errorf("recover vault objects: %w", err)
+	}
 	info, err := os.Lstat(src)
 	if err != nil {
 		return Entry{}, err
@@ -281,7 +284,8 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 	e := Entry{id, name, info.Size(), time.Now().UTC()}
 	m.Entries = append(m.Entries, e)
 	if err := v.writeManifest(m, passphrase); err != nil {
-		_ = os.Remove(filepath.Join(objDir, id+".age"))
+		// Manifest publication may have succeeded before a later durability error.
+		// Keep the object; reconciliation preserves unproven files for review.
 		return Entry{}, err
 	}
 	return e, nil
@@ -474,6 +478,9 @@ func (v *Vault) Remove(id, passphrase string) error {
 	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return err
+	}
+	if err := recoverObjects(v.root, m); err != nil {
+		return fmt.Errorf("recover vault objects: %w", err)
 	}
 	i := -1
 	for n := range m.Entries {

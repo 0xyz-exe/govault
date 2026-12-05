@@ -12,7 +12,7 @@ GoVault is a local-first Go CLI prototype for protecting explicitly selected fil
 
 ## Status
 
-GoVault supports `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, and authenticated `remove --dry-run`. OS-backed cross-process locks are implemented on Unix and Windows. The project is under active development, has not been independently audited, and is not ready for production-critical data. Crash recovery, filesystem race hardening, broader fuzz/failure testing, native CLI end-to-end tests, and release screenshots remain incomplete. The current locking changes are on [PR #1](https://github.com/0xyz-exe/govault/pull/1); required CI passed on its current head.
+GoVault supports `init`, `add`, `list`, `extract`, `verify`, `info`, `remove`, and authenticated `remove --dry-run`. OS-backed cross-process locks are implemented on Unix and Windows. Mutating operations authenticate the manifest and fail closed if unreferenced object files exist; they preserve those files for explicit review because filename patterns do not prove ownership. This avoids unsafe orphan deletion but means interrupted operations may require operator cleanup. This is not a power-loss durability guarantee: directory-entry synchronization and interrupted initialization recovery are not implemented. GoVault remains under active development, has not been independently audited, and is not ready for production-critical data. Filesystem race hardening, broader fuzz/failure testing, native CLI end-to-end tests, and external security review remain incomplete. Main-branch CI passed on the merge commit; see [CI run #47363997612](https://github.com/0xyz-exe/govault/actions/runs/47363997612).
 
 ## Build
 
