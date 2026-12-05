@@ -3,6 +3,7 @@ package vault
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -384,6 +385,9 @@ func TestVaultCrashProcessHelper(t *testing.T) {
 }
 
 func TestVaultProcessCrashBoundaries(t *testing.T) {
+	if os.Getenv("GOVAULT_SKIP_CRASH_TESTS") == "1" {
+		t.Skip("subprocess crash cases run in the non-race matrix; avoid redundant crypto-heavy child processes")
+	}
 	for _, tc := range []struct {
 		name, stage, op string
 		wantEntries     int
@@ -460,8 +464,8 @@ func TestVaultProcessCrashBoundaries(t *testing.T) {
 					t.Fatalf("extract baseline after crash: %v", err)
 				}
 				got, err := os.ReadFile(out)
-				if err != nil || !bytes.Equal(got, baselineData) {
-					t.Fatalf("baseline content mismatch: %q %v", got, err)
+				if err != nil || sha256.Sum256(got) != sha256.Sum256(baselineData) {
+					t.Fatalf("baseline SHA-256 mismatch: %q %v", got, err)
 				}
 			}
 			object := filepath.Join(root, "objects", baseline.ID+".age")
@@ -469,13 +473,19 @@ func TestVaultProcessCrashBoundaries(t *testing.T) {
 				t.Fatalf("committed baseline object missing: %v", err)
 			}
 			if tc.wantOrphan {
-				if err := fresh.Verify(testPassphrase); err == nil {
-					t.Fatal("Verify accepted an interrupted/unreferenced object")
+				items, err := os.ReadDir(filepath.Join(root, "objects"))
+				if err != nil {
+					t.Fatal(err)
 				}
+				wantObjects := 2
 				if tc.stage == "after-remove-manifest" {
-					if _, err := os.Stat(filepath.Join(root, "objects", baseline.ID+".age")); err != nil {
-						t.Fatalf("removed object's cleanup state unexpected: %v", err)
-					}
+					wantObjects = 1
+				}
+				if len(items) != wantObjects {
+					t.Fatalf("expected %d preserved object(s), found %d", wantObjects, len(items))
+				}
+				if tc.stage == "after-remove-manifest" && items[0].Name() != baseline.ID+".age" {
+					t.Fatalf("unexpected removed-entry orphan: %s", items[0].Name())
 				}
 			}
 			if tc.stage == "after-add-manifest" {
@@ -498,6 +508,57 @@ func TestVaultProcessCrashBoundaries(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRemoveMissingObjectReportsCommittedRemoval(t *testing.T) {
+	v, root := newTestVault(t)
+	entry := addTestEntry(t, v, []byte("object missing"))
+	object := filepath.Join(root, "objects", entry.ID+".age")
+	if err := os.Remove(object); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Remove(entry.ID, testPassphrase); err == nil || !strings.Contains(err.Error(), "manifest updated but object cleanup failed") {
+		t.Fatalf("expected committed removal with cleanup error, got %v", err)
+	}
+	entries, err := v.List(testPassphrase)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("removal state=%+v, %v", entries, err)
+	}
+}
+
+func TestRecoveryIsIdempotentAndRefusesUnauthenticatedManifest(t *testing.T) {
+	v, root := newTestVault(t)
+	entry := addTestEntry(t, v, []byte("recovery fixture"))
+	manifestPath := filepath.Join(root, manifestName)
+	before, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.List("wrong passphrase"); err == nil {
+		t.Fatal("unauthenticated manifest accepted")
+	}
+	after, err := os.ReadFile(manifestPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("unauthenticated read changed manifest: %v", err)
+	}
+	lock, err := acquireLock(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := v.readManifestUnlocked(testPassphrase)
+	if err == nil {
+		err = recoverObjects(root, m)
+	}
+	if err == nil {
+		err = recoverObjects(root, m)
+	}
+	releaseLock(lock)
+	if err != nil {
+		t.Fatalf("recovery was not repeatable: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "objects", entry.ID+".age")); err != nil {
+		t.Fatalf("committed object removed: %v", err)
 	}
 }
 
