@@ -37,16 +37,18 @@ type manifest struct {
 	Entries []Entry `json:"entries"`
 }
 type Vault struct {
-	root            string
-	publish         func(src, dst string) error
-	createObject    func(dir, pattern string) (*os.File, error)
-	writeObject     func(io.Writer, io.Reader) (int64, error)
-	closeObject     func(io.WriteCloser) error
-	syncObject      func(*os.File) error
-	createManifest  func(string, string) (*os.File, error)
-	manifestWriteFn func(io.Writer, []byte) error
-	closeManifest   func(io.WriteCloser) error
-	syncManifest    func(*os.File) error
+	root              string
+	publish           func(src, dst string) error
+	createObject      func(dir, pattern string) (*os.File, error)
+	writeObject       func(io.Writer, io.Reader) (int64, error)
+	closeObject       func(io.WriteCloser) error
+	syncObject        func(*os.File) error
+	createManifest    func(string, string) (*os.File, error)
+	manifestWriteFn   func(io.Writer, []byte) error
+	closeManifest     func(io.WriteCloser) error
+	syncManifest      func(*os.File) error
+	removeObject      func(string) error
+	writeManifestHook func(manifest, string) error
 }
 
 func (v *Vault) publishFile(src, dst string) error {
@@ -246,6 +248,9 @@ func (v *Vault) readManifestUnlocked(passphrase string) (manifest, error) {
 }
 
 func (v *Vault) writeManifest(m manifest, passphrase string) error {
+	if v.writeManifestHook != nil {
+		return v.writeManifestHook(m, passphrase)
+	}
 	return v.writeManifestWithPublisher(m, passphrase, v.publishFile)
 }
 
@@ -580,11 +585,22 @@ func (v *Vault) Remove(id, passphrase string) error {
 	}
 	old := m.Entries[i]
 	m.Entries = append(m.Entries[:i], m.Entries[i+1:]...)
-	if err := v.writeManifest(m, passphrase); err != nil {
+	writeManifest := v.writeManifest
+	if v.publish != nil {
+		writeManifest = func(m manifest, passphrase string) error {
+			return v.writeManifestWithPublisher(m, passphrase, v.publish)
+		}
+	}
+	if err := writeManifest(m, passphrase); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(v.root, "objects", old.ID+".age")); err != nil {
-		return fmt.Errorf("manifest updated but object cleanup failed: %w", err)
+	objectPath := filepath.Join(v.root, "objects", old.ID+".age")
+	removeObject := v.removeObject
+	if removeObject == nil {
+		removeObject = os.Remove
+	}
+	if err := removeObject(objectPath); err != nil {
+		return fmt.Errorf("manifest updated but object cleanup failed for %s: %w", old.ID, err)
 	}
 	return nil
 }

@@ -1,12 +1,16 @@
 package vault
 
 import (
+	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAddPublicationFailuresPreserveCommittedStateAndSource(t *testing.T) {
@@ -149,7 +153,8 @@ func TestManifestFailuresPreserveAuthoritativeState(t *testing.T) {
 	for _, failAt := range []string{"create", "write", "close", "sync", "publish-after"} {
 		t.Run(failAt, func(t *testing.T) {
 			v, _ := newTestVault(t)
-			baseline := addTestEntry(t, v, []byte("manifest baseline"))
+			baselineData := []byte("manifest baseline")
+			baseline := addTestEntry(t, v, baselineData)
 			unknown := filepath.Join(v.root, "objects", "operator-file")
 			if err := os.WriteFile(unknown, []byte("keep unknown data"), 0600); err != nil {
 				t.Fatal(err)
@@ -322,6 +327,251 @@ func TestRemoveCompletesAfterManifestCommitBeforeObjectCleanup(t *testing.T) {
 	}
 	if err := v.Verify(testPassphrase); err != nil {
 		t.Fatalf("vault invalid after explicit orphan resolution: %v", err)
+	}
+}
+
+func TestVaultCrashProcessHelper(t *testing.T) {
+	stage := os.Getenv("GOVAULT_CRASH_STAGE")
+	if stage == "" {
+		return
+	}
+	root := os.Getenv("GOVAULT_CRASH_ROOT")
+	v, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause := func() { _, _ = os.Stdout.WriteString("READY\n"); select {} }
+	if stage == "holding-lock" {
+		lock, err := acquireLock(root, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = lock
+		pause()
+	}
+	if stage == "during-object-create" {
+		v.createObject = func(dir, pattern string) (*os.File, error) {
+			f, err := os.CreateTemp(dir, pattern)
+			if err == nil {
+				pause()
+			}
+			return f, err
+		}
+	}
+	if stage == "after-object-publish" || stage == "after-add-manifest" || stage == "after-remove-manifest" {
+		v.publish = func(src, dst string) error {
+			if err := publish(src, dst); err != nil {
+				return err
+			}
+			name := filepath.Base(dst)
+			if (stage == "after-object-publish" && strings.HasSuffix(name, ".age")) ||
+				(stage == "after-add-manifest" && name == manifestName && os.Getenv("GOVAULT_CRASH_OP") == "add") ||
+				(stage == "after-remove-manifest" && name == manifestName && os.Getenv("GOVAULT_CRASH_OP") == "remove") {
+				pause()
+			}
+			return nil
+		}
+	}
+	if os.Getenv("GOVAULT_CRASH_OP") == "remove" {
+		if err := v.Remove(os.Getenv("GOVAULT_CRASH_ID"), testPassphrase); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if _, err := v.Add(os.Getenv("GOVAULT_CRASH_SOURCE"), testPassphrase); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVaultProcessCrashBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, op string
+		wantEntries     int
+		wantOrphan      bool
+	}{
+		{"during-object-create", "during-object-create", "add", 1, true},
+		{"after-object-publication", "after-object-publish", "add", 1, true},
+		{"after-add-manifest-publication", "after-add-manifest", "add", 2, false},
+		{"after-remove-manifest-publication", "after-remove-manifest", "remove", 0, true},
+		{"while-holding-exclusive-lock", "holding-lock", "lock", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, root := newTestVault(t)
+			baselineData := []byte("committed before crash")
+			baseline := addTestEntry(t, v, baselineData)
+			source := filepath.Join(t.TempDir(), "crash-source.bin")
+			if err := os.WriteFile(source, []byte("new committed payload"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestVaultCrashProcessHelper$")
+			cmd.Env = append(os.Environ(), "GOVAULT_CRASH_STAGE="+tc.stage, "GOVAULT_CRASH_ROOT="+root, "GOVAULT_CRASH_OP="+tc.op, "GOVAULT_CRASH_SOURCE="+source, "GOVAULT_CRASH_ID="+baseline.ID)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			ready := make(chan error, 1)
+			go func() {
+				line, readErr := bufio.NewReader(stdout).ReadString('\n')
+				if readErr == nil && strings.TrimSpace(line) != "READY" {
+					readErr = fmt.Errorf("unexpected child signal %q", line)
+				}
+				ready <- readErr
+			}()
+			select {
+			case err := <-ready:
+				if err != nil {
+					t.Fatalf("child never reached crash boundary: %v", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("child did not reach crash boundary before timeout")
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatalf("terminate child: %v", err)
+			}
+			if err := cmd.Wait(); err == nil {
+				t.Fatal("killed child exited successfully")
+			}
+			cmd.Process = nil
+			fresh, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := acquireLock(root, true)
+			if err != nil {
+				t.Fatalf("lock not released after child termination: %v", err)
+			}
+			releaseLock(lock)
+			entries, err := fresh.List(testPassphrase)
+			if err != nil || len(entries) != tc.wantEntries {
+				t.Fatalf("entries after crash=%+v err=%v", entries, err)
+			}
+			if tc.wantEntries > 0 {
+				out := filepath.Join(t.TempDir(), "recovered.bin")
+				if err := fresh.Extract(baseline.ID, out, testPassphrase); err != nil {
+					t.Fatalf("extract baseline after crash: %v", err)
+				}
+				got, err := os.ReadFile(out)
+				if err != nil || !bytes.Equal(got, baselineData) {
+					t.Fatalf("baseline content mismatch: %q %v", got, err)
+				}
+			}
+			object := filepath.Join(root, "objects", baseline.ID+".age")
+			if _, err := os.Stat(object); err != nil {
+				t.Fatalf("committed baseline object missing: %v", err)
+			}
+			if tc.wantOrphan {
+				if err := fresh.Verify(testPassphrase); err == nil {
+					t.Fatal("Verify accepted an interrupted/unreferenced object")
+				}
+				if tc.stage == "after-remove-manifest" {
+					if _, err := os.Stat(filepath.Join(root, "objects", baseline.ID+".age")); err != nil {
+						t.Fatalf("removed object's cleanup state unexpected: %v", err)
+					}
+				}
+			}
+			if tc.stage == "after-add-manifest" {
+				for _, e := range entries {
+					if e.Name == filepath.Base(source) {
+						out := filepath.Join(t.TempDir(), "new.bin")
+						if err := fresh.Extract(e.ID, out, testPassphrase); err != nil {
+							t.Fatal(err)
+						}
+						data, err := os.ReadFile(out)
+						if err != nil || string(data) != "new committed payload" {
+							t.Fatalf("committed Add lost data: %q %v", data, err)
+						}
+					}
+				}
+			}
+			if tc.stage == "holding-lock" {
+				if err := fresh.Verify(testPassphrase); err != nil {
+					t.Fatalf("vault unreadable after lock-holder death: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveFailureBoundariesPreserveCommittedState(t *testing.T) {
+	for _, failAt := range []string{"manifest-before", "manifest-after", "object-cleanup"} {
+		t.Run(failAt, func(t *testing.T) {
+			v, root := newTestVault(t)
+			source := filepath.Join(t.TempDir(), "source.bin")
+			original := []byte("remove fixture contents")
+			if err := os.WriteFile(source, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := v.Add(source, testPassphrase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unknown := filepath.Join(root, "operator-file")
+			if err := os.WriteFile(unknown, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			object := filepath.Join(root, "objects", entry.ID+".age")
+			if failAt == "manifest-before" || failAt == "manifest-after" {
+				v.writeManifestHook = func(m manifest, pass string) error {
+					if failAt == "manifest-before" {
+						return os.ErrPermission
+					}
+					if err := v.writeManifestWithPublisher(m, pass, func(src, dst string) error {
+						if err := publish(src, dst); err != nil {
+							return err
+						}
+						if filepath.Base(dst) == manifestName {
+							return os.ErrPermission
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+					return os.ErrPermission
+				}
+			} else {
+				v.removeObject = func(string) error { return os.ErrPermission }
+			}
+			err = v.Remove(entry.ID, testPassphrase)
+			if err == nil {
+				t.Fatal("expected injected failure")
+			}
+			entries, listErr := v.List(testPassphrase)
+			committedRemoval := failAt != "manifest-before"
+			wantEntries := 1
+			if committedRemoval {
+				wantEntries = 0
+			}
+			if listErr != nil || len(entries) != wantEntries {
+				t.Fatalf("unexpected committed state: entries=%+v err=%v", entries, listErr)
+			}
+			if committedRemoval && !strings.Contains(err.Error(), "manifest updated") && failAt == "object-cleanup" {
+				t.Fatalf("cleanup failure not reported as committed removal: %v", err)
+			}
+			_, objectErr := os.Stat(object)
+			if failAt == "manifest-before" && objectErr != nil {
+				t.Fatalf("prepublication failure lost object: %v", objectErr)
+			}
+			if failAt != "manifest-before" && objectErr != nil {
+				t.Fatalf("uncertain/failed cleanup lost object: %v", objectErr)
+			}
+			if data, err := os.ReadFile(source); err != nil || !bytes.Equal(data, original) {
+				t.Fatalf("source changed: %q %v", data, err)
+			}
+			if !committedRemoval {
+				if err := v.Verify(testPassphrase); err != nil {
+					t.Fatalf("baseline not readable: %v", err)
+				}
+			}
+		})
 	}
 }
 
