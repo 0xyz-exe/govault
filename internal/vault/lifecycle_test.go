@@ -35,6 +35,40 @@ func addTestEntry(t *testing.T, v *Vault, data []byte) Entry {
 	return e
 }
 
+func TestInitRefusesExistingValidOrUnrelatedDirectory(t *testing.T) {
+	v, root := newTestVault(t)
+	manifestPath := filepath.Join(root, manifestName)
+	before, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Init(testPassphrase); err == nil {
+		t.Fatal("Init replaced a valid vault")
+	}
+	after, err := os.ReadFile(manifestPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("valid vault changed: %v", err)
+	}
+	unrelated := filepath.Join(t.TempDir(), "not-a-vault")
+	if err := os.Mkdir(unrelated, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(unrelated, "operator-data")
+	if err := os.WriteFile(marker, []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(unrelated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Init(testPassphrase); err == nil {
+		t.Fatal("Init accepted unrelated non-empty directory")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "preserve" {
+		t.Fatalf("unrelated data changed: %q %v", data, err)
+	}
+}
+
 func TestRemoveAndInfoLifecycle(t *testing.T) {
 	v, root := newTestVault(t)
 	e := addTestEntry(t, v, []byte("synthetic data"))

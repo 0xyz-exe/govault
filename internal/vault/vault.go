@@ -36,7 +36,87 @@ type manifest struct {
 	Version int     `json:"version"`
 	Entries []Entry `json:"entries"`
 }
-type Vault struct{ root string }
+type Vault struct {
+	root              string
+	publish           func(src, dst string) error
+	createObject      func(dir, pattern string) (*os.File, error)
+	writeObject       func(io.Writer, io.Reader) (int64, error)
+	closeObject       func(io.WriteCloser) error
+	syncObject        func(*os.File) error
+	createManifest    func(string, string) (*os.File, error)
+	manifestWriteFn   func(io.Writer, []byte) error
+	closeManifest     func(io.WriteCloser) error
+	syncManifest      func(*os.File) error
+	removeObject      func(string) error
+	writeManifestHook func(manifest, string) error
+}
+
+func (v *Vault) publishFile(src, dst string) error {
+	if v.publish != nil {
+		return v.publish(src, dst)
+	}
+	return publish(src, dst)
+}
+
+func (v *Vault) createObjectFile(dir, pattern string) (*os.File, error) {
+	if v.createObject != nil {
+		return v.createObject(dir, pattern)
+	}
+	return os.CreateTemp(dir, pattern)
+}
+
+func (v *Vault) writeEncryptedObject(dst io.Writer, src io.Reader) (int64, error) {
+	if v.writeObject != nil {
+		return v.writeObject(dst, src)
+	}
+	return io.Copy(dst, src)
+}
+
+func (v *Vault) closeEncryptedObject(w io.WriteCloser) error {
+	if v.closeObject != nil {
+		return v.closeObject(w)
+	}
+	return w.Close()
+}
+
+func (v *Vault) syncObjectFile(f *os.File) error {
+	if v.syncObject != nil {
+		return v.syncObject(f)
+	}
+	return f.Sync()
+}
+
+func (v *Vault) createManifestFile(dir, pattern string) (*os.File, error) {
+	if v.createManifest != nil {
+		return v.createManifest(dir, pattern)
+	}
+	return os.CreateTemp(dir, pattern)
+}
+
+func (v *Vault) writeEncryptedManifest(w io.Writer, m manifest) error {
+	if v.manifestWriteFn != nil {
+		data, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return v.manifestWriteFn(w, append(data, '\n'))
+	}
+	return json.NewEncoder(w).Encode(m)
+}
+
+func (v *Vault) closeEncryptedManifest(w io.WriteCloser) error {
+	if v.closeManifest != nil {
+		return v.closeManifest(w)
+	}
+	return w.Close()
+}
+
+func (v *Vault) syncManifestFile(f *os.File) error {
+	if v.syncManifest != nil {
+		return v.syncManifest(f)
+	}
+	return f.Sync()
+}
 
 func Open(root string) (*Vault, error) {
 	abs, err := filepath.Abs(root)
@@ -168,12 +248,23 @@ func (v *Vault) readManifestUnlocked(passphrase string) (manifest, error) {
 }
 
 func (v *Vault) writeManifest(m manifest, passphrase string) error {
+	if v.writeManifestHook != nil {
+		return v.writeManifestHook(m, passphrase)
+	}
+	return v.writeManifestWithPublisher(m, passphrase, v.publishFile)
+}
+
+func (v *Vault) writeManifestWithPublisher(m manifest, passphrase string, publishFile func(string, string) error) error {
+	return v.writeManifestWithOperations(m, passphrase, publishFile, v.createManifestFile, v.writeEncryptedManifest, v.closeEncryptedManifest, v.syncManifestFile)
+}
+
+func (v *Vault) writeManifestWithOperations(m manifest, passphrase string, publishFile func(string, string) error, createTemp func(string, string) (*os.File, error), encode func(io.Writer, manifest) error, closeWriter func(io.WriteCloser) error, syncFile func(*os.File) error) error {
 	key, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return err
 	}
 	key.SetWorkFactor(18)
-	f, err := os.CreateTemp(v.root, ".manifest-*.tmp")
+	f, err := createTemp(v.root, ".manifest-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -188,16 +279,16 @@ func (v *Vault) writeManifest(m manifest, passphrase string) error {
 		f.Close()
 		return err
 	}
-	encErr := json.NewEncoder(w).Encode(m)
-	closeErr := w.Close()
-	syncErr := f.Sync()
+	encErr := encode(w, m)
+	closeErr := closeWriter(w)
+	syncErr := syncFile(f)
 	fileErr := f.Close()
 	for _, e := range []error{encErr, closeErr, syncErr, fileErr} {
 		if e != nil {
 			return e
 		}
 	}
-	return publish(name, filepath.Join(v.root, manifestName))
+	return publishFile(name, filepath.Join(v.root, manifestName))
 }
 
 func (v *Vault) Add(src, passphrase string) (Entry, error) {
@@ -209,6 +300,9 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 	m, err := v.readManifestUnlocked(passphrase)
 	if err != nil {
 		return Entry{}, err
+	}
+	if err := recoverObjects(v.root, m); err != nil {
+		return Entry{}, fmt.Errorf("recover vault objects: %w", err)
 	}
 	info, err := os.Lstat(src)
 	if err != nil {
@@ -237,7 +331,7 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 	}
 	defer input.Close()
 	objDir := filepath.Join(v.root, "objects")
-	tmp, err := os.CreateTemp(objDir, ".object-*.tmp")
+	tmp, err := v.createObjectFile(objDir, ".object-*.tmp")
 	if err != nil {
 		return Entry{}, err
 	}
@@ -263,25 +357,26 @@ func (v *Vault) Add(src, passphrase string) (Entry, error) {
 		tmp.Close()
 		return Entry{}, err
 	}
-	copied, copyErr := io.Copy(w, input)
+	copied, copyErr := v.writeEncryptedObject(w, input)
 	if copyErr == nil && copied != info.Size() {
 		copyErr = errors.New("input file changed while it was being encrypted")
 	}
-	closeErr := w.Close()
-	syncErr := tmp.Sync()
+	closeErr := v.closeEncryptedObject(w)
+	syncErr := v.syncObjectFile(tmp)
 	fileErr := tmp.Close()
 	for _, e := range []error{copyErr, closeErr, syncErr, fileErr} {
 		if e != nil {
 			return Entry{}, e
 		}
 	}
-	if err := os.Rename(tmpName, filepath.Join(objDir, id+".age")); err != nil {
+	if err := v.publishFile(tmpName, filepath.Join(objDir, id+".age")); err != nil {
 		return Entry{}, err
 	}
 	e := Entry{id, name, info.Size(), time.Now().UTC()}
 	m.Entries = append(m.Entries, e)
 	if err := v.writeManifest(m, passphrase); err != nil {
-		_ = os.Remove(filepath.Join(objDir, id+".age"))
+		// Manifest publication may have succeeded before a later durability error.
+		// Keep the object; reconciliation preserves unproven files for review.
 		return Entry{}, err
 	}
 	return e, nil
@@ -475,6 +570,9 @@ func (v *Vault) Remove(id, passphrase string) error {
 	if err != nil {
 		return err
 	}
+	if err := recoverObjects(v.root, m); err != nil {
+		return fmt.Errorf("recover vault objects: %w", err)
+	}
 	i := -1
 	for n := range m.Entries {
 		if m.Entries[n].ID == id {
@@ -487,11 +585,22 @@ func (v *Vault) Remove(id, passphrase string) error {
 	}
 	old := m.Entries[i]
 	m.Entries = append(m.Entries[:i], m.Entries[i+1:]...)
-	if err := v.writeManifest(m, passphrase); err != nil {
+	writeManifest := v.writeManifest
+	if v.publish != nil {
+		writeManifest = func(m manifest, passphrase string) error {
+			return v.writeManifestWithPublisher(m, passphrase, v.publish)
+		}
+	}
+	if err := writeManifest(m, passphrase); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(v.root, "objects", old.ID+".age")); err != nil {
-		return fmt.Errorf("manifest updated but object cleanup failed: %w", err)
+	objectPath := filepath.Join(v.root, "objects", old.ID+".age")
+	removeObject := v.removeObject
+	if removeObject == nil {
+		removeObject = os.Remove
+	}
+	if err := removeObject(objectPath); err != nil {
+		return fmt.Errorf("manifest updated but object cleanup failed for %s: %w", old.ID, err)
 	}
 	return nil
 }
